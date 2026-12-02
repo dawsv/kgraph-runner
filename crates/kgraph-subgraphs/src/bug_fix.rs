@@ -501,17 +501,41 @@ impl Fix {
             .collect()
     }
 
+    fn has_pattern_context(&self) -> bool {
+        match self.cfg.bug_spec.get("pattern_context") {
+            Some(Value::Object(map)) => !map.is_empty(),
+            Some(Value::String(text)) => !text.trim_matches(whitespace).is_empty(),
+            _ => false,
+        }
+    }
+
     fn packet(&self) -> Value {
         let mut packet = self.settings.clone();
-        let mut instructions = vec!["Investigate the bug and apply the fix in repo_dir."];
+        let mut instructions = vec![
+            "Ensure the bug (and any related cluster reports fixed together) is marked in_progress in the tracker before editing code.",
+            "Investigate the bug and apply the fix in repo_dir.",
+        ];
         if let Some(review) = &self.cfg.review_feedback {
             if !review.is_empty() {
                 packet.insert("review_feedback".into(), json!(review));
                 instructions.push("Address the reviewer notes in review_feedback before delivering the revised fix.");
             }
         }
-        instructions.extend(["Use the commands, logs, and repair_feedback to address verification failures.",
-            "Deliver fix_report.json with the requested integer revision or newer, a root_cause, a summary, and a list of changed_files."]);
+        if self.has_pattern_context() {
+            if let Some(ctx) = self.cfg.bug_spec.get("pattern_context") {
+                packet.insert("pattern_context".into(), ctx.clone());
+            }
+            instructions.push(
+                "Review pattern_context (Bug Tracker summary and related reports) for repetitive patterns or shared systemic root causes, and deliver a deep fundamental fix rather than a shallow symptom patch.",
+            );
+            instructions.push(
+                "Include non-empty pattern_analysis and why_fundamental fields in fix_report.json explaining the pattern check and why this fix addresses the underlying root cause.",
+            );
+        }
+        instructions.extend([
+            "Use the commands, logs, and repair_feedback to address verification failures.",
+            "Deliver fix_report.json with the requested integer revision or newer, a root_cause, a summary, and a list of changed_files.",
+        ]);
         packet.extend(json!({"stage":"apply_fix", "bug_id":self.id, "bug_spec":self.cfg.bug_spec, "spec_path":self.path("bug_spec.json"),
             "log_paths":self.logs(true), "instructions":instructions}).as_object().unwrap().clone());
         Value::Object(packet)
@@ -613,6 +637,17 @@ impl Fix {
             remove_file(&final_summary)?;
             return Ok(VerifyOutcome::fail("invalid_fix_report", "Provide the required revision, a non-empty summary and root_cause, and a changed_files list of paths in fix_report.json."));
         }
+        if self.has_pattern_context()
+            && !["pattern_analysis", "why_fundamental"]
+                .iter()
+                .all(|k| report.get(*k).is_some_and(nonempty))
+        {
+            remove_file(&final_summary)?;
+            return Ok(VerifyOutcome::fail(
+                "shallow_fix_report",
+                "When pattern_context is provided, include non-empty pattern_analysis and why_fundamental in fix_report.json confirming a deep fundamental fix rather than a shallow symptom patch.",
+            ));
+        }
         let review_attempts = self
             .cfg
             .review_feedback
@@ -633,8 +668,13 @@ impl Fix {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .unwrap_or(&self.id);
-        let fix = json!({"bug_id":self.id, "title":title, "root_cause": report["root_cause"], "summary":report["summary"],
+        let mut fix = json!({"bug_id":self.id, "title":title, "root_cause": report["root_cause"], "summary":report["summary"],
             "changed_files":report["changed_files"], "revision":report["revision"], "attempts":attempts, "log_paths":self.logs(true)});
+        for extra in ["pattern_analysis", "why_fundamental"] {
+            if let Some(value) = report.get(extra).filter(|v| nonempty(v)) {
+                fix[extra] = value.clone();
+            }
+        }
         init_qa_checklist(
             &self.path("manual_qa.json"),
             &self.id,
@@ -1539,5 +1579,88 @@ subprocess.run([sys.executable, '-c', sys.argv[1]])
             .contains("QA Scorecard"));
         cfg.resource = None;
         assert!(create_bug_batch_graph(cfg).unwrap()[1].deps().is_empty());
+    }
+
+    #[test]
+    fn pattern_context_requires_fundamental_fix_fields_and_records_them_in_summary() {
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        let work = dir.path().join("work");
+        fs::create_dir(&repo).unwrap();
+        fs::write(repo.join("value"), "ok").unwrap();
+        let spec = json!({
+            "id": "pattern-1",
+            "title": "Fix recurring focus loss",
+            "pattern_context": {
+                "summary_text": "3 open focus bugs in DesktopLibrary",
+                "related_reports": [{"id": "bug-2", "title": "Alt+Tab drops icon"}]
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let cfg = DesktopBugFixConfig {
+            bug_spec: spec,
+            work_dir: work.clone(),
+            repo_dir: repo,
+            test_cmd: Some(CommandSpec::Args(vec!["true".into()])),
+            watch_globs: vec!["value".into()],
+            ..Default::default()
+        };
+        let run = || {
+            let mut rcfg = RunnerConfig::new(dir.path().join("state.json"));
+            rcfg.logger = Some(Arc::new(|_| {}));
+            GraphRunner::new(rcfg)
+                .unwrap()
+                .run(
+                    &[Node::LoopSubgraph(
+                        create_desktop_bug_fix_subgraph(cfg.clone()).unwrap(),
+                    )],
+                    &Context::new(),
+                    "",
+                )
+                .map_err(Box::new)
+        };
+        let err = run().unwrap_err();
+        assert!(err.awaiting_subagents);
+        let bug_dir = work.join("bugs/pattern-1");
+        let packet = read_object(&bug_dir.join("fix_packet.json")).unwrap();
+        assert!(packet.get("pattern_context").is_some());
+        write_json(
+            &bug_dir.join("fix_report.json"),
+            &json!({"revision": 0, "root_cause": "USS override", "summary": "Fixed", "changed_files": ["value"]}),
+            true,
+        )
+        .unwrap();
+        let retry = run().unwrap_err();
+        assert!(retry.awaiting_subagents);
+        let retry_packet = read_object(&bug_dir.join("fix_packet.json")).unwrap();
+        assert_eq!(
+            retry_packet["repair_feedback"][0]["error_signature"],
+            "shallow_fix_report"
+        );
+        write_json(
+            &bug_dir.join("fix_report.json"),
+            &json!({
+                "revision": retry_packet["revision"],
+                "root_cause": "USS specificity collision on shared focus class",
+                "summary": "Fix shared focus selector across DesktopLibrary",
+                "changed_files": ["value"],
+                "pattern_analysis": "Checked 7d summary and related Alt+Tab focus reports sharing .view-mode-switch.",
+                "why_fundamental": "Fixes shared focus state specificity rather than patching one button instance."
+            }),
+            true,
+        )
+        .unwrap();
+        run().unwrap();
+        let summary = read_object(&bug_dir.join("final_summary.json")).unwrap();
+        assert!(summary["pattern_analysis"]
+            .as_str()
+            .unwrap()
+            .contains("Alt+Tab"));
+        assert!(summary["why_fundamental"]
+            .as_str()
+            .unwrap()
+            .contains("shared focus state"));
     }
 }

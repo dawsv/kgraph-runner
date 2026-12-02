@@ -2152,6 +2152,7 @@ impl Spec<'_> {
                     timeout_s: self.or("timeout_s", default.timeout_s)?,
                     reviewer: self.or("reviewer", None)?,
                     tester: self.or("tester", None)?,
+                    min_age_hours: self.or("min_age_hours", default.min_age_hours)?,
                     verify_fns: BTreeMap::new(),
                 })
             }

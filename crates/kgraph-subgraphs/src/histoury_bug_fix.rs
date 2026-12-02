@@ -47,6 +47,7 @@ pub struct HistouryBugFixConfig {
     pub timeout_s: Option<f64>,
     pub reviewer: Option<String>,
     pub tester: Option<String>,
+    pub min_age_hours: Option<u64>,
 }
 
 impl Default for HistouryBugFixConfig {
@@ -70,6 +71,7 @@ impl Default for HistouryBugFixConfig {
             timeout_s: Some(300.0),
             reviewer: None,
             tester: None,
+            min_age_hours: None,
         }
     }
 }
@@ -177,6 +179,22 @@ impl Batch {
                 if !bug["requires_ui_capture"].is_boolean() {
                     return Err(format!("Bug {id}: requires_ui_capture must be a boolean"));
                 }
+                if let Some(min_hours) = self.cfg.min_age_hours.filter(|&hours| hours > 0) {
+                    let created_raw = text(&bug, "created_at").map_err(|_| {
+                        format!(
+                            "Bug {id}: provide RFC3339 created_at to verify min_age_hours ({min_hours}h)"
+                        )
+                    })?;
+                    let created = chrono::DateTime::parse_from_rfc3339(created_raw)
+                        .map_err(|e| format!("Bug {id}: invalid created_at {created_raw:?}: {e}"))?;
+                    let age = chrono::Utc::now()
+                        .signed_duration_since(created.with_timezone(&chrono::Utc));
+                    if age < chrono::Duration::hours(min_hours as i64) {
+                        return Err(format!(
+                            "Bug {id}: must be at least {min_hours} hours old before fixing (created_at={created_raw})"
+                        ));
+                    }
+                }
                 parse_command(&bug["repro_cmd"], "repro_cmd")?;
                 Ok(bug)
             })
@@ -211,9 +229,14 @@ impl Batch {
                     Ok(json!({
                         "stage":"fetch_bug_reports","bug_reports_url":b.cfg.bug_reports_url,"batch_id":b.cfg.batch_id,
                         "product":b.cfg.product,"platforms":b.platforms,"repos":b.cfg.repos.keys().collect::<Vec<_>>(),
-                        "instructions":["Select the assigned reports for this product from Admin and write bug_batch.json.",
-                        "Include a repro_cmd if the workflow has no build, test command, or verifier for this bug."],
-                        "schema":{"batch_id":b.cfg.batch_id,"product":b.cfg.product,"bugs":[{"id":"bug-123","title":"Bug title","description":"Observed behavior","platform":b.platforms[0],"repo":b.cfg.repos.keys().next(),"repro_steps":["Step to reproduce"],"expected":"Expected behavior","requires_ui_capture":true}]}
+                        "min_age_hours":b.cfg.min_age_hours,
+                        "instructions":[
+                            "Select the assigned reports for this product from Admin and write bug_batch.json.",
+                            "When min_age_hours is set, include created_at on each bug and only select reports at least min_age_hours old.",
+                            "Set each selected bug to in_progress in the tracker before editing code, and attach pattern_context from the Bug Tracker summary to drive a deep fundamental fix.",
+                            "Include a repro_cmd if the workflow has no build, test command, or verifier for this bug."
+                        ],
+                        "schema":{"batch_id":b.cfg.batch_id,"product":b.cfg.product,"bugs":[{"id":"bug-123","title":"Bug title","description":"Observed behavior","platform":b.platforms[0],"repo":b.cfg.repos.keys().next(),"created_at":"2026-11-24T00:00:00Z","repro_steps":["Step to reproduce"],"expected":"Expected behavior","requires_ui_capture":true,"pattern_context":{"summary_text":"Optional Bug Tracker summary excerpt"}}]}
                     }))
                 }),
                 deps: vec![],
@@ -687,6 +710,12 @@ impl Batch {
             let mut item = self.fix_evidence(&bug, &fix)?;
             lines.push(format!("\n## {id} — {}\n\n{}\n\n- Repository: {}\n- Build: {}\n- Tests: {}\n- Verification: {}\n- Verified on attempt {} (revision {})",
                 text(&bug,"title")?,text(&fix,"summary")?,text(&bug,"repo")?,text(&build,"detail")?,text(&tests,"detail")?,text(&check,"detail")?,fix["attempts"],fix["revision"]));
+            if let Some(analysis) = fix.get("pattern_analysis").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                lines.push(format!("- Pattern analysis: {analysis}"));
+            }
+            if let Some(rationale) = fix.get("why_fundamental").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                lines.push(format!("- Fundamental fix rationale: {rationale}"));
+            }
             for (name, path) in fix["log_paths"].as_object().unwrap() {
                 lines.push(format!("- {name} log: `{}`", path.as_str().unwrap()))
             }
@@ -1269,7 +1298,8 @@ pub fn create_histoury_bug_fix_graph(mut cfg: HistouryBugFixConfig) -> Result<Ve
             cfg.batch_id,
             cfg.product,
             cfg.repos,
-            cfg.bug_reports_url
+            cfg.bug_reports_url,
+            cfg.min_age_hours
         ])),
         cfg,
     });
@@ -1713,5 +1743,39 @@ mod tests {
             json!({"batch_id":"desktop-42","product":"app","bugs":[good,duplicate]}),
         );
         assert!(f.run().unwrap_err().reason.contains("Duplicate bug ID"));
+    }
+
+    #[test]
+    fn min_age_hours_rejects_young_or_undated_bugs_and_accepts_aged_bugs() {
+        let mut f = Fixture::new(None);
+        f.cfg.min_age_hours = Some(24);
+        let (p, _) = f.wait("fetch_bug_reports");
+        assert_eq!(p["min_age_hours"], json!(24));
+
+        // Missing created_at is rejected.
+        f.save(
+            "bug_batch.json",
+            json!({"batch_id":"desktop-42","product":"desktop","bugs":[bug("a", false)]}),
+        );
+        assert!(f.run().unwrap_err().reason.contains("created_at"));
+
+        // Younger than 24h is rejected.
+        let mut fresh = Value::Object(bug("a", false));
+        fresh["created_at"] = json!((chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339());
+        f.save(
+            "bug_batch.json",
+            json!({"batch_id":"desktop-42","product":"desktop","bugs":[fresh]}),
+        );
+        assert!(f.run().unwrap_err().reason.contains("at least 24 hours old"));
+
+        // At least 24h old is accepted and reaches apply_fix.
+        let mut aged = Value::Object(bug("a", false));
+        aged["created_at"] = json!((chrono::Utc::now() - chrono::Duration::hours(30)).to_rfc3339());
+        f.save(
+            "bug_batch.json",
+            json!({"batch_id":"desktop-42","product":"desktop","bugs":[aged]}),
+        );
+        let (fix_pkt, _) = f.wait("apply_fix");
+        assert_eq!(fix_pkt["bug_id"], "a");
     }
 }
